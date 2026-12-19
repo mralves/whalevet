@@ -1,6 +1,6 @@
 [tools]
 go = "1.27"
-golangci-lint = "2.13"
+golangci-lint = "2.16"
 gotestsum = "1.13"
 mockery = "3.7"
 act = "0.2"
