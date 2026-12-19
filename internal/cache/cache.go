@@ -60,3 +60,9 @@ func (c *ImageCache) ProxyRefFor(originalRef string) string {
 func MakeProxyRef(originalRef string) string {
 	return ProxyImagePrefix + originalRef
 }
+
+// Delete drops the entry so the next create re-runs injection, e.g. after the
+// injected image was removed from the daemon by prune or rmi.
+func (c *ImageCache) Delete(originalRef string) {
+	c.images.Delete(originalRef)
+}

@@ -159,9 +159,12 @@ func opensslSubjectHash(der []byte) (string, error) {
 func InjectCertsViaCommit(client *DockerClient, originalRef string, certFiles map[string][]byte, caRules []config.Injection) (string, error) {
 	proxyRef := cache.MakeProxyRef(originalRef)
 
-	inspect, err := inspectImage(client, originalRef)
+	inspect, exists, err := inspectImage(client, originalRef)
 	if err != nil {
 		return "", fmt.Errorf("inspect image: %w", err)
+	}
+	if !exists {
+		return "", fmt.Errorf("no such image: %s", originalRef)
 	}
 
 	if HasProxyLabel(inspect.Config.Labels) {
@@ -494,23 +497,37 @@ func getArchive(client *DockerClient, containerID, containerPath string) (tarByt
 	return tarBytes, true, nil
 }
 
-func inspectImage(client *DockerClient, ref string) (*ImageInspectResponse, error) {
+// inspectImage returns the image config and whether the image exists, like
+// getArchive: a 404 is a definite "no" rather than an error. Other daemon
+// failures are returned so callers can choose how to degrade.
+func inspectImage(client *DockerClient, ref string) (*ImageInspectResponse, bool, error) {
 	resp, err := client.httpClient.Get(fmt.Sprintf("http://localhost/images/%s/json", ref))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("inspect returned %d: %s", resp.StatusCode, string(body))
+		return nil, false, fmt.Errorf("inspect returned %d: %s", resp.StatusCode, string(body))
 	}
 
 	var inspect ImageInspectResponse
 	if err := json.NewDecoder(resp.Body).Decode(&inspect); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &inspect, nil
+	return &inspect, true, nil
+}
+
+// ImageExists reports whether ref is present in the daemon. A missing image is
+// (false, nil); other failures are returned so callers can keep trusting a
+// cached ref when the daemon cannot be reached.
+func ImageExists(client *DockerClient, ref string) (bool, error) {
+	_, exists, err := inspectImage(client, ref)
+	return exists, err
 }
 
 func createTempContainer(client *DockerClient, imageRef string, inspect *ImageInspectResponse) (string, error) {

@@ -453,7 +453,7 @@ func (p *HTTPProxy) handleContainerCreateConn(clientConn net.Conn, req *http.Req
 		return
 	}
 
-	if proxyRef := p.imageCache.ProxyRefFor(imageReq.Image); proxyRef != "" {
+	if proxyRef := p.imageCache.ProxyRefFor(imageReq.Image); proxyRef != "" && !p.cachedImageGone(imageReq.Image, proxyRef) {
 		log.Printf("[HTTP] Image %s already intercepted, using %s", imageReq.Image, proxyRef)
 		audit("container_create", "image", imageReq.Image, "proxy_ref", proxyRef, "cached", true)
 		newBody, err := replaceImage(body, proxyRef)
@@ -514,6 +514,29 @@ func (p *HTTPProxy) handleContainerCreateConn(clientConn net.Conn, req *http.Req
 		return
 	}
 	p.forwardHTTPConn(clientConn, req, newBody)
+}
+
+// cachedImageGone reports whether a cached injected image no longer exists in
+// the daemon (removed by prune/rmi while the proxy was running). The cache
+// lives only in memory and is never invalidated by the daemon, so without this
+// check the create is rewritten to a missing image and fails with
+// "No such image: whalevet-injected/...". On a definite miss the entry is
+// dropped so the caller re-injects; on an inspect error the cache is trusted.
+func (p *HTTPProxy) cachedImageGone(originalRef, proxyRef string) bool {
+	if p.dockerClient == nil {
+		return false
+	}
+	exists, err := image.ImageExists(p.dockerClient, proxyRef)
+	if err != nil {
+		log.Printf("[HTTP] Could not verify cached image %s (%v), using it anyway", proxyRef, err)
+		return false
+	}
+	if exists {
+		return false
+	}
+	log.Printf("[HTTP] Cached image %s no longer exists, re-injecting", proxyRef)
+	p.imageCache.Delete(originalRef)
+	return true
 }
 
 // handleImageCreateConn intercepts image pulls (POST /images/create). The
