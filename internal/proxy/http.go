@@ -212,11 +212,26 @@ func isUpgradeRequest(r *http.Request) bool {
 	return upgrade != "" && strings.Contains(strings.ToLower(connection), "upgrade")
 }
 
-// copyToThenClose copies src to dst and then closes dst, so a client or backend
-// that hangs up early unblocks the reverse tunnel copy instead of leaving both
-// copies blocked forever.
-func copyToThenClose(dst io.WriteCloser, src io.Reader) {
-	io.Copy(dst, src) //nolint:errcheck // teardown is signalled by closing dst either way
+// closeWriter is implemented by net.TCPConn and net.UnixConn. It signals EOF
+// on one direction of a bidirectional connection without tearing down the
+// other direction.
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// copyToThenHalfClose copies src to dst, then closes only dst's write side.
+// Hijacked Docker streams (exec/attach) are bidirectional: the client finishes
+// sending stdin long before the daemon finishes sending stdout/stderr and the
+// exit status. Closing the whole connection when stdin ends aborts the daemon
+// side and silently drops the rest of the stream (e.g. `docker exec -i` with
+// piped input producing no output). Fall back to a full close on transports
+// that do not support a half-close, so the reverse copy still unblocks.
+func copyToThenHalfClose(dst net.Conn, src io.Reader) {
+	io.Copy(dst, src) //nolint:errcheck // teardown is signalled by closing dst's write side either way
+	if cw, ok := dst.(closeWriter); ok {
+		_ = cw.CloseWrite()
+		return
+	}
 	_ = dst.Close()
 }
 
@@ -229,22 +244,14 @@ func (p *HTTPProxy) tunnelUpgrade(clientConn net.Conn, clientReader *bufio.Reade
 	}
 	defer backendConn.Close()
 
+	// Request.Write serializes the headers and the body together and closes
+	// req.Body, so no separate body forwarding is needed (or possible).
 	if err := req.Write(backendConn); err != nil {
 		log.Printf("[PROXY] Failed to forward upgrade request: %v", err)
 		return
 	}
 
-	if req.Body != nil {
-		body, err := io.ReadAll(req.Body)
-		if err != nil {
-			log.Printf("[PROXY] Failed to read downstream body: %v", err)
-		}
-		if len(body) > 0 {
-			backendConn.Write(body)
-		}
-	}
-
-	go copyToThenClose(backendConn, clientReader)
+	go copyToThenHalfClose(backendConn, clientReader)
 	io.Copy(clientConn, backendConn) //nolint:errcheck // client is closed by the copier / deferred Close
 }
 
@@ -264,7 +271,7 @@ func (p *HTTPProxy) tunnelRaw(clientConn net.Conn, prefix []byte, clientReader *
 		}
 	}
 
-	go copyToThenClose(backendConn, clientReader)
+	go copyToThenHalfClose(backendConn, clientReader)
 	io.Copy(clientConn, backendConn) //nolint:errcheck // client is closed by the copier / deferred Close
 }
 
@@ -342,7 +349,7 @@ func (p *HTTPProxy) forwardHTTPConn(clientConn net.Conn, req *http.Request, body
 			log.Printf("[PROXY] Failed to write 101: %v", err)
 			return
 		}
-		go copyToThenClose(backendConn, clientConn)
+		go copyToThenHalfClose(backendConn, clientConn)
 		io.Copy(clientConn, backendReader) //nolint:errcheck // teardown signalled by closing backendConn via the client-side copier
 		return
 	}
